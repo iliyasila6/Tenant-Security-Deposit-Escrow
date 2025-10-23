@@ -12,6 +12,9 @@
 (define-constant ERR-INSUFFICIENT-FUNDS (err u110))
 (define-constant ERR-ALREADY-RELEASED (err u111))
 (define-constant ERR-TOO-EARLY (err u112))
+(define-constant ERR-EXTENSION-EXISTS (err u113))
+(define-constant ERR-NO-EXTENSION-PENDING (err u114))
+(define-constant ERR-ALREADY-APPROVED (err u115))
 
 (define-data-var next-lease-id uint u1)
 (define-data-var platform-fee-rate uint u250)
@@ -69,6 +72,19 @@
     }
 )
 
+(define-map lease-extensions
+    { lease-id: uint }
+    {
+        requested-by: principal,
+        extension-blocks: uint,
+        new-monthly-rent: uint,
+        requested-at: uint,
+        landlord-approved: bool,
+        tenant-approved: bool,
+        executed: bool,
+    }
+)
+
 (define-read-only (get-lease (lease-id uint))
     (map-get? leases { lease-id: lease-id })
 )
@@ -83,6 +99,10 @@
 
 (define-read-only (get-damage-report (lease-id uint))
     (map-get? damage-reports { lease-id: lease-id })
+)
+
+(define-read-only (get-lease-extension (lease-id uint))
+    (map-get? lease-extensions { lease-id: lease-id })
 )
 
 (define-read-only (get-contract-balance)
@@ -463,6 +483,99 @@
         (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-OWNER-ONLY)
         (asserts! (> amount u0) ERR-INVALID-AMOUNT)
         (try! (as-contract (stx-transfer? amount tx-sender CONTRACT-OWNER)))
+        (ok true)
+    )
+)
+
+(define-public (request-lease-extension
+        (lease-id uint)
+        (extension-blocks uint)
+        (new-monthly-rent uint)
+    )
+    (let (
+            (lease (unwrap! (map-get? leases { lease-id: lease-id }) ERR-LEASE-NOT-FOUND))
+            (current-block stacks-block-height)
+        )
+        (asserts!
+            (or (is-eq tx-sender (get landlord lease)) (is-eq tx-sender (get tenant lease)))
+            ERR-UNAUTHORIZED
+        )
+        (asserts! (get lease-active lease) ERR-LEASE-NOT-FOUND)
+        (asserts! (> extension-blocks u0) ERR-INVALID-AMOUNT)
+        (asserts! (> new-monthly-rent u0) ERR-INVALID-AMOUNT)
+        (asserts! (is-none (map-get? lease-extensions { lease-id: lease-id }))
+            ERR-EXTENSION-EXISTS
+        )
+
+        (map-set lease-extensions { lease-id: lease-id } {
+            requested-by: tx-sender,
+            extension-blocks: extension-blocks,
+            new-monthly-rent: new-monthly-rent,
+            requested-at: current-block,
+            landlord-approved: (is-eq tx-sender (get landlord lease)),
+            tenant-approved: (is-eq tx-sender (get tenant lease)),
+            executed: false,
+        })
+
+        (ok true)
+    )
+)
+
+(define-public (approve-lease-extension (lease-id uint))
+    (let (
+            (lease (unwrap! (map-get? leases { lease-id: lease-id }) ERR-LEASE-NOT-FOUND))
+            (extension (unwrap! (map-get? lease-extensions { lease-id: lease-id })
+                ERR-NO-EXTENSION-PENDING
+            ))
+            (is-landlord (is-eq tx-sender (get landlord lease)))
+            (is-tenant (is-eq tx-sender (get tenant lease)))
+        )
+        (asserts! (or is-landlord is-tenant) ERR-UNAUTHORIZED)
+        (asserts! (not (get executed extension)) ERR-ALREADY-RELEASED)
+
+        (asserts!
+            (if is-landlord
+                (not (get landlord-approved extension))
+                (not (get tenant-approved extension))
+            )
+            ERR-ALREADY-APPROVED
+        )
+
+        (let ((updated-extension (merge extension {
+                landlord-approved: (or (get landlord-approved extension) is-landlord),
+                tenant-approved: (or (get tenant-approved extension) is-tenant),
+            })))
+            (map-set lease-extensions { lease-id: lease-id } updated-extension)
+
+            (if (and (get landlord-approved updated-extension) (get tenant-approved updated-extension))
+                (try! (execute-lease-extension lease-id))
+                true
+            )
+
+            (ok true)
+        )
+    )
+)
+
+(define-private (execute-lease-extension (lease-id uint))
+    (let (
+            (lease (unwrap! (map-get? leases { lease-id: lease-id }) ERR-LEASE-NOT-FOUND))
+            (extension (unwrap! (map-get? lease-extensions { lease-id: lease-id })
+                ERR-NO-EXTENSION-PENDING
+            ))
+            (new-lease-end (+ (get lease-end lease) (get extension-blocks extension)))
+        )
+        (map-set leases { lease-id: lease-id }
+            (merge lease {
+                lease-end: new-lease-end,
+                monthly-rent: (get new-monthly-rent extension),
+            })
+        )
+
+        (map-set lease-extensions { lease-id: lease-id }
+            (merge extension { executed: true })
+        )
+
         (ok true)
     )
 )
