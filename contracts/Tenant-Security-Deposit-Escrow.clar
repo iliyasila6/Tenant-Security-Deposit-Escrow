@@ -579,3 +579,48 @@
         (ok true)
     )
 )
+
+(define-read-only (preview-deposit-release (lease-id uint))
+    (match (map-get? leases { lease-id: lease-id })
+        lease (match (map-get? deposits { lease-id: lease-id })
+            deposit (let (
+                    (deposit-amount (get amount deposit))
+                    (platform-fee (calculate-platform-fee deposit-amount))
+                    (net-amount (- deposit-amount platform-fee))
+                    (damage-report (map-get? damage-reports { lease-id: lease-id }))
+                )
+                (ok {
+                    lease-id: lease-id,
+                    total-deposit: deposit-amount,
+                    platform-fee: platform-fee,
+                    has-damage-report: (is-some damage-report),
+                    damage-deduction: (if (is-some damage-report)
+                        (get amount-claimed (unwrap-panic damage-report))
+                        u0
+                    ),
+                    tenant-receives: (if (is-some damage-report)
+                        (let (
+                                (deduction (get amount-claimed (unwrap-panic damage-report)))
+                                (tenant-amount (- deposit-amount deduction))
+                                (tenant-fee (calculate-platform-fee tenant-amount))
+                            )
+                            (- tenant-amount tenant-fee)
+                        )
+                        net-amount
+                    ),
+                    landlord-receives: (if (is-some damage-report)
+                        (let (
+                                (deduction (get amount-claimed (unwrap-panic damage-report)))
+                                (landlord-fee (calculate-platform-fee deduction))
+                            )
+                            (- deduction landlord-fee)
+                        )
+                        u0
+                    ),
+                })
+            )
+            (err ERR-NOT-PAID)
+        )
+        (err ERR-LEASE-NOT-FOUND)
+    )
+)
